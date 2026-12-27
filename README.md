@@ -1,0 +1,69 @@
+# postgres-readmodel-kit
+
+A SQL reference implementation for keeping one current reading per weather
+station. The only runtime dependency is PostgreSQL. All examples are synthetic.
+
+## Try it
+
+Use an empty disposable database. The install creates a new `rm` schema and
+fails if it already exists. Run from the repository root:
+
+```sh
+createdb kit_demo
+psql -X -1 -v ON_ERROR_STOP=1 -d kit_demo -f kit.sql
+psql -X -v ON_ERROR_STOP=1 -d kit_demo <<'SQL'
+INSERT INTO rm.sample VALUES (1,'ridge',7,14), (2,'ridge',7,16);
+SELECT rm.refresh(100); -- 1 distinct station processed
+TABLE rm.latest;        -- ridge, 2, 7, 16
+DELETE FROM rm.sample WHERE id = 2;
+SELECT rm.rebuild();    -- generation 2
+TABLE rm.latest;        -- ridge, 1, 7, 14
+SQL
+```
+
+## Consistency contract
+
+* `rm.winners` defines identity and ordering once for both paths. Highest tick
+  wins, then highest unique sample ID. The trigger queues both sides of a move;
+  deleting the final sample removes the projected row on refresh.
+* Each worker calls `SELECT rm.refresh(100)` in its own short **READ COMMITTED**
+  transaction. Claims use `SKIP LOCKED` in ticket order. Zero means nothing
+  claimable right now, not necessarily an empty queue. Poll again with backoff.
+  Repeated writes share one ticket. The upsert waits behind an in-flight claim
+  and recreates work after commit. Rollback restores both rows and tickets.
+* `rm.rebuild()` blocks source writes and takes the generation row exclusively
+  while workers hold it in shared mode. It builds a fresh generation, flips the
+  pointer and deletes obsolete rows and tickets in one transaction. Readers of
+  `rm.latest` see a complete old or new generation per statement, without DDL.
+  The return value is the generation, not the row count.
+
+## Adapting it
+
+Replace the sample table, identity, winner ordering and snapshot columns together.
+For joins, invalidate every affected key and fence every source in a consistent
+order during rebuilds. Do not bypass row triggers with `TRUNCATE` or write to
+internal tables. Functions run with caller rights; use trusted roles and grant
+readers only schema usage and SELECT on `rm.latest`.
+
+This is eventual consistency, not an event log. Supply your own scheduler,
+retry whole transactions after deadlocks, and monitor queue depth and age.
+Avoid mixing writes and maintenance in the same transaction. Budget for a second
+copy, WAL and vacuum during rebuilds. Rollback is transactional, not a way to
+restore a previous generation after commit.
+
+## Integration tests
+
+Use a separate empty disposable database: tests create and drop `rm` with
+CASCADE. Python and psycopg are only needed for tests.
+
+```sh
+createdb kit_test
+python -m pip install 'psycopg[binary]>=3.2,<4'
+KIT_TEST_DSN='dbname=kit_test' python test_kit.py
+```
+
+CI runs PostgreSQL 15–18. Independent connections exercise overlapping workers,
+rollback, reader visibility and writer contention. Lock tests check actual
+blocking PIDs rather than assuming a query started after a fixed delay.
+
+MIT licensed.
