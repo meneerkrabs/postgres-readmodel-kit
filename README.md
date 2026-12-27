@@ -75,6 +75,50 @@ installs the example schema on import.
   or zero if live is zero. `quote_identifier` accepts a single lowercase
   ASCII identifier, not qualified names or arbitrary SQL.
 
+### Refresh workers
+
+`claim_listener(key, conn, log, already_standing_by=False)` tries a session
+advisory lock on a dedicated tuple-row connection. Retry only after a miss;
+set `already_standing_by=True` to avoid repeated standby logs. On success,
+keep the session open, then explicitly unlock or disconnect. Returning the
+session to a pool does not release the lock.
+
+Use a trusted search path and simple lowercase identifiers. Here `conn` is a
+dedicated psycopg autocommit connection and `readings` is a populated
+materialized view with a unique index covering every row:
+
+```python
+import logging
+from time import monotonic
+from postgres_readmodel import RefreshStatus, refresh_materialized_view
+
+status = RefreshStatus("refresh_log")
+status.ensure(conn)
+status.started(conn, "readings")
+start = monotonic()
+try:
+    mode = refresh_materialized_view(conn, "readings", logging.getLogger())
+except Exception as exc:
+    status.finished(conn, "readings", int((monotonic() - start) * 1000), False, str(exc))
+    raise
+else:
+    status.finished(conn, "readings", int((monotonic() - start) * 1000), True)
+```
+
+Status writes never commit. Starting preserves the last completed verdict;
+finishing increments the count and stores at most 1000 error characters.
+`concurrently=False` selects a blocking refresh. `disk_full_fallback=True`
+opts into one blocking retry on messages containing “no space left on device”
+or “could not write to file”. It attempts a **connection-wide rollback**
+first, so never enable it on a connection carrying unrelated writes.
+
+### Build and test
+
+`python -m pip wheel --no-deps -w dist .` builds the Python wheel. Install
+with `python -m pip install dist/*.whl` in a fresh virtual environment.
+The example SQL is installed under `share/postgres-readmodel-kit/kit.sql`
+relative to the installation data prefix. No database driver is bundled.
+
 Run `python -m unittest -v test_helpers` without a database.
 
 ## Integration tests

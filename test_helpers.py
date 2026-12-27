@@ -1,7 +1,10 @@
+import logging
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+import postgres_readmodel as kit
 
 from postgres_readmodel import PageCache, read_sql, checkout, open_once
 
@@ -99,3 +102,73 @@ class AcquisitionTests(unittest.TestCase):
         self.assertIs(start(), pool)
         self.assertIs(start(), pool)
         self.assertEqual(pool.open.call_count, 2)
+
+
+class _Follower:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
+        return self
+
+    def fetchone(self):
+        return (False,)
+
+
+class LeadershipTests(unittest.TestCase):
+    def test_the_first_standby_is_logged(self):
+        conn = _Follower()
+
+        with self.assertLogs("test-standby", level="INFO") as captured:
+            kit.claim_listener(
+                17, conn, logging.getLogger("test-standby")
+            )
+
+        self.assertEqual(1, len(captured.records))
+        self.assertIn("standing by", captured.records[0].getMessage())
+
+    def test_a_repeat_standby_is_not(self):
+        conn = _Follower()
+        log = logging.getLogger("test-standby-repeat")
+
+        with patch.object(log, "info") as info:
+            leader = kit.claim_listener(
+                17, conn, log, already_standing_by=True
+            )
+
+        self.assertFalse(leader)
+        info.assert_not_called()
+        self.assertTrue(any("pg_try_advisory_lock" in sql for sql, _ in conn.calls))
+
+
+class RefreshTests(unittest.TestCase):
+    def test_invalid_identifier_never_touches_connection(self):
+        for name in ("bad.name", "x; select 1"):
+            conn = Mock()
+            with self.assertRaises(ValueError):
+                kit.refresh_materialized_view(conn, name, Mock())
+            self.assertEqual(conn.mock_calls, [])
+            with self.assertRaises(ValueError):
+                kit.RefreshStatus(name)
+
+    def test_disk_failure_rolls_back_before_single_retry(self):
+        from unittest.mock import call
+        for cause in ("No space left on device", "could not write to file"):
+            conn = Mock()
+            conn.execute.side_effect = [RuntimeError(cause), None]
+            mode = kit.refresh_materialized_view(conn, "latest", Mock(), disk_full_fallback=True)
+            self.assertEqual(mode, "nonconcurrent-fallback")
+            self.assertEqual(conn.mock_calls, [
+                call.execute('REFRESH MATERIALIZED VIEW CONCURRENTLY "latest"'),
+                call.rollback(), call.execute('REFRESH MATERIALIZED VIEW "latest"'),
+            ])
+
+    def test_no_implicit_retry(self):
+        for cause, enabled in (("no space left on device", False), ("other", True)):
+            conn = Mock()
+            conn.execute.side_effect = RuntimeError(cause)
+            with self.assertRaisesRegex(RuntimeError, cause):
+                kit.refresh_materialized_view(conn, "latest", Mock(), disk_full_fallback=enabled)
+            conn.rollback.assert_not_called()
+            self.assertEqual(conn.execute.call_count, 1)

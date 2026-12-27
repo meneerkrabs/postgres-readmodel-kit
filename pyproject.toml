@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools==80.9.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "postgres-readmodel-kit"
+version = "0.2.0"
+description = "Transaction-aware PostgreSQL refresh helpers and a sample incremental read model"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "meneerkrabs"}]
+
+[tool.setuptools]
+py-modules = ["postgres_readmodel"]
+
+[tool.setuptools.data-files]
+"share/postgres-readmodel-kit" = ["kit.sql"]

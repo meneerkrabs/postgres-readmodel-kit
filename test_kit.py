@@ -1,3 +1,4 @@
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 import time
@@ -6,7 +7,10 @@ import unittest
 
 import psycopg
 
-from postgres_readmodel import get_table_stats, quote_identifier, read_sql
+from postgres_readmodel import (
+    RefreshStatus, claim_listener, get_table_stats, quote_identifier, read_sql,
+    refresh_materialized_view,
+)
 
 
 def connect():
@@ -37,6 +41,52 @@ class Kit(unittest.TestCase):
         for invalid in ('', '1sample', 'schema.name', 'a"b', 'a; select 1'):
             with self.assertRaises(ValueError):
                 quote_identifier(invalid)
+
+
+    def test_finished_verdict_survives_start_and_rollback(self):
+        status = RefreshStatus("refresh_log")
+        with self.db.transaction(force_rollback=True):
+            status.ensure(self.db)
+            status.ensure(self.db)
+            def snapshot():
+                return self.db.execute("""
+                    SELECT last_ok, last_error, last_started_at IS NOT NULL,
+                           last_duration_ms, refresh_count FROM refresh_log
+                """).fetchone()
+            status.started(self.db, "latest")
+            self.assertEqual(snapshot(), (False, None, True, None, 0))
+            status.finished(self.db, "latest", 10, True)
+            status.started(self.db, "latest")
+            self.assertEqual(snapshot(), (True, None, True, 10, 1))
+            status.finished(self.db, "latest", 11, False, "x" * 1001)
+            status.started(self.db, "latest")
+            self.assertEqual(snapshot(), (False, "x" * 1000, True, 11, 2))
+            with self.db.transaction(force_rollback=True):
+                status.finished(self.db, "latest", 12, True)
+                self.assertEqual(snapshot(), (True, None, True, 12, 3))
+            self.assertEqual(snapshot(), (False, "x" * 1000, True, 11, 2))
+
+    def test_materialized_refresh_modes(self):
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("CREATE MATERIALIZED VIEW readings AS SELECT * FROM rm.sample")
+            self.db.execute("CREATE UNIQUE INDEX ON readings (id)")
+            for concurrent, mode in ((True, "concurrent"), (False, "nonconcurrent")):
+                self.db.execute("UPDATE rm.sample SET reading=reading+1")
+                result = refresh_materialized_view(self.db, "readings", logging.getLogger(),
+                                                   concurrently=concurrent)
+                self.assertEqual(result, mode)
+                self.assertEqual(self.db.execute("TABLE readings EXCEPT TABLE rm.sample").fetchall(), [])
+
+    def test_listener_lock_released_on_disconnect(self):
+        log = logging.getLogger()
+        with connect() as other:
+            self.assertTrue(claim_listener(17, other, log))
+            self.assertFalse(claim_listener(17, self.db, log))
+        # Closing the client can precede server-side session cleanup. Wait
+        # on the same lock with the connection's bounded statement timeout.
+        with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(17)")
+        self.assertTrue(claim_listener(17, self.db, log))
 
     def test_changes(self):
         q = self.db.execute
