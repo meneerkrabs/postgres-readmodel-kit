@@ -6,6 +6,8 @@ import unittest
 
 import psycopg
 
+from postgres_readmodel import get_table_stats, quote_identifier, read_sql
+
 
 def connect():
     return psycopg.connect(os.environ["KIT_TEST_DSN"], autocommit=True,
@@ -17,7 +19,7 @@ class Kit(unittest.TestCase):
         self.db = connect()
         self.addCleanup(self.db.close)
         with self.db.transaction():
-            self.db.execute(Path("kit.sql").read_text())
+            self.db.execute(read_sql(Path(__file__).with_name("kit.sql")))
         self.addCleanup(self.db.execute, "DROP SCHEMA rm CASCADE")
         self.db.execute("""INSERT INTO rm.sample VALUES
             (1, 'east', 5, 10), (2, 'east', 5, 20), (3, 'west', 1, 30)""")
@@ -25,6 +27,16 @@ class Kit(unittest.TestCase):
     def rows(self, db=None):
         return (db or self.db).execute(
             "SELECT station, reading FROM rm.latest ORDER BY station").fetchall()
+
+    def test_table_stats_and_identifiers(self):
+        with self.db.transaction(force_rollback=True):
+            name = quote_identifier('sample_1')
+            self.assertEqual(name, '"sample_1"')
+            self.db.execute(f'CREATE TABLE public.{name} (id integer)')
+            self.assertIn(('sample_1', 0, 0, 0.0), get_table_stats(self.db))
+        for invalid in ('', '1sample', 'schema.name', 'a"b', 'a; select 1'):
+            with self.assertRaises(ValueError):
+                quote_identifier(invalid)
 
     def test_changes(self):
         q = self.db.execute

@@ -51,6 +51,32 @@ Avoid mixing writes and maintenance in the same transaction. Budget for a second
 copy, WAL and vacuum during rebuilds. Rollback is transactional, not a way to
 restore a previous generation after commit.
 
+## Optional Python helpers
+
+Copy `postgres_readmodel.py` and `LICENSE` from one pinned revision. The module
+uses only the standard library (Python 3.10+); it neither opens a database nor
+installs the example schema on import.
+
+* `read_sql(Path("migrations"))` reads UTF-8 `.sql` files in filename order,
+  separated by blank lines. An empty directory fails. `legacy=True` falls back
+  to a sibling `.sql` file only when the directory is missing. The caller
+  owns transaction boundaries, migration history and execution of trusted SQL.
+* `PageCache(ttl=60, max_items=500, max_entries=50)` stores dictionaries by
+  reference. Use `store((generation, key), page)` and `get((generation, key))`;
+  a miss returns `None`. Don't mutate cached pages. Reads update LRU order,
+  not age. Empty pages cost one item. A nonpositive TTL disables storage.
+* `with checkout(factory, 5, acquire_timeout=1) as conn:` uses a pool's
+  `connection(timeout=...)` context. The factory receives `acquire_timeout`
+  only for bounded calls. `open_once(pool, lock, is_open, mark_open, timeout)`
+  handles lazy startup with caller-owned state. Both accept `error=` for a
+  driver-specific timeout type. This budget does not limit SQL execution.
+* `get_table_stats(conn)` reads public-schema dead/live estimates from
+  `pg_stat_user_tables` using tuple rows. The percentage is dead/live × 100,
+  or zero if live is zero. `quote_identifier` accepts a single lowercase
+  ASCII identifier, not qualified names or arbitrary SQL.
+
+Run `python -m unittest -v test_helpers` without a database.
+
 ## Integration tests
 
 Use a separate empty disposable database: tests create and drop `rm` with
@@ -58,8 +84,8 @@ CASCADE. Python and psycopg are only needed for tests.
 
 ```sh
 createdb kit_test
-python -m pip install 'psycopg[binary]>=3.2,<4'
-KIT_TEST_DSN='dbname=kit_test' python test_kit.py
+python -m pip install 'psycopg[binary]==3.2.13'
+KIT_TEST_DSN='dbname=kit_test' python -m unittest -v test_helpers test_kit
 ```
 
 CI runs PostgreSQL 15–18. Independent connections exercise overlapping workers,
