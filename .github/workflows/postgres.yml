@@ -32,3 +32,7 @@ jobs:
         env:
           KIT_TEST_DSN: postgresql://postgres@localhost:5432/postgres
           PGPASSWORD: ephemeral
+      - name: Compare incremental results to full recomputation
+        env:
+          PGPASSWORD: ephemeral
+        run: psql -X -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -f ci/projection.sql
